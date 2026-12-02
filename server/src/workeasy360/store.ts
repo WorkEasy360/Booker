@@ -5,9 +5,10 @@ import { applyCleanup } from '../db/cleanup';
 import { DEFAULT_COUNTRY, DEFAULT_CURRENCY, DEFAULT_DATE_FORMAT, newBusinessLocale } from '../services/business-locale';
 import type { AnswerStore } from './entitlements';
 import type { JoinRole } from './config';
+import { roleForNewMember, roleSource } from './roles';
 
 // Everything WorkEasy360 sign-in keeps, in the same SQLite database as the rest of the app (migration
-// 018_workeasy360_sso). Every instance of the API that opens this database file sees the same rows, so a sign-in flow,
+// 025_workeasy360_sso). Every instance of the API that opens this database file sees the same rows, so a sign-in flow,
 // a logout token or an entitlement answer recorded by one instance holds for all of them.
 
 /**
@@ -97,6 +98,8 @@ export interface SignInIdentity {
   organizationName?: string | undefined;
   email: string;
   name?: string | undefined;
+  /** ADR-078's product_role, already checked for its shape; read only when the account is created. */
+  productRole?: string | undefined;
 }
 
 export type ProvisionOutcome =
@@ -121,7 +124,9 @@ function userById(id: string): UserRow | undefined {
  *   its business (unless provisioning is off) with this person as its administrator;
  * - a user belongs to exactly one business, so a person already here for another organization is
  *   `other_organization`: one sign-in never reaches two businesses;
- * - someone new to an existing business joins with the configured role (staff unless set to manager).
+ * - someone new to an existing business joins with WorkEasy360's product_role mapped (roles.ts), or the configured
+ *   default role when there is none; never as Owner (admin), which only the business's creator gets;
+ * - the role is decided once, when the account is created: a returning person keeps the role given here.
  */
 export function provisionSignIn(identity: SignInIdentity, options: { defaultRole: JoinRole; provision: boolean }): ProvisionOutcome {
   return db.transaction((): ProvisionOutcome => {
@@ -158,7 +163,7 @@ export function provisionSignIn(identity: SignInIdentity, options: { defaultRole
 
     let organizationId: string;
     let organizationCreated = false;
-    let role: string = options.defaultRole;
+    let role: string = roleForNewMember(identity.productRole, options.defaultRole);
     if (orgLink) {
       organizationId = orgLink.organization_id;
     } else {
@@ -172,7 +177,7 @@ export function provisionSignIn(identity: SignInIdentity, options: { defaultRole
       db.prepare(`INSERT INTO workeasy360_organizations (w360_organization_id, organization_id, linked_by) VALUES (?, ?, 'first_sign_in')`)
         .run(identity.organizationId, organizationId);
       organizationCreated = true;
-      // The person whose sign-in creates the business is its first administrator, as with a web sign-up.
+      // The person whose sign-in creates the business is its Owner (admin), as with a web sign-up: never a claim.
       role = 'admin';
     }
     const userId = `user-${nanoid(8)}`;
@@ -182,7 +187,7 @@ export function provisionSignIn(identity: SignInIdentity, options: { defaultRole
     db.prepare(
       `INSERT INTO workeasy360_identities (issuer, subject, user_id, email_at_link, linked_by, last_sign_in_at) VALUES (?, ?, ?, ?, 'sign_in', ?)`
     ).run(identity.issuer, identity.subject, userId, identity.email, now());
-    audit('workeasy360.sign_in_provisioned', { userId, organizationId, w360OrganizationId: identity.organizationId, organizationCreated, role });
+    audit('workeasy360.sign_in_provisioned', { userId, organizationId, w360OrganizationId: identity.organizationId, organizationCreated, role, roleSource: roleSource(identity.productRole, organizationCreated) });
     return { kind: 'ok', userId, organizationId, role, staffId: null, email: identity.email, name, organizationCreated, userCreated: true };
   }).immediate();
 }

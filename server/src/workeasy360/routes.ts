@@ -7,6 +7,7 @@ import { workeasy360 } from './runtime';
 import { endSessionsForLogoutToken, providerSessionEnded, provisionSignIn, saveLoginFlow, takeLoginFlow } from './store';
 import { log } from './log';
 import { START_PATH } from './config';
+import { clearSignedOut, signedOutMarker } from './marker';
 
 /** How long a sign-in may take between the redirect to WorkEasy360 and the callback. */
 export const FLOW_TTL_SECONDS = 600;
@@ -28,13 +29,15 @@ export type SsoErrorCode =
   | 'no_organization' | 'email_unverified' | 'wrong_organization' | 'not_entitled' | 'membership_inactive'
   | 'organization_inactive' | 'integration_suspended' | 'access_policy_denied' | 'access_unverified'
   | 'account_conflict' | 'other_organization' | 'identity_conflict' | 'account_disabled' | 'no_business'
-  | 'business_unavailable' | 'session_ended';
+  | 'business_unavailable' | 'session_ended' | 'no_seat';
 
 /** The provider's OAuth error codes (OIDC contract section 7) shown with a specific message. */
 const PROVIDER_ERRORS: Record<string, SsoErrorCode> = {
   access_denied: 'cancelled',
   invalid_grant: 'expired',
   product_not_entitled: 'not_entitled',
+  product_no_seat: 'no_seat',
+  organization_required: 'no_organization',
   membership_inactive: 'membership_inactive',
   organization_inactive: 'organization_inactive',
   integration_suspended: 'integration_suspended',
@@ -42,6 +45,12 @@ const PROVIDER_ERRORS: Record<string, SsoErrorCode> = {
   temporarily_unavailable: 'unavailable',
   server_error: 'unavailable',
 };
+
+/**
+ * What WorkEasy360 answers to a silent (prompt=none) start when it cannot sign the person in without showing a page:
+ * nothing went wrong, they simply are not signed in there. They land on the sign-in page with no error.
+ */
+const SILENT_ERRORS = new Set(['login_required', 'interaction_required', 'consent_required', 'account_selection_required']);
 
 /** Entitlement reasons (entitlement API section 4) the sign-in page explains. */
 const DENIAL_REASONS = new Set(['not_entitled', 'expired', 'suspended', 'read_only', 'membership_inactive', 'no_seat']);
@@ -90,7 +99,7 @@ function flowCookieOptions() {
  * "Continue with WorkEasy360", mounted at /api/auth/workeasy360 (docs/workeasy360-sso.md):
  *
  * - `GET /config` tells the sign-in page whether WorkEasy360 sign-in is on and whether it is the only way in;
- * - `GET /start[?organization=<uuid>][&returnTo=/path]` keeps state, nonce and the PKCE verifier server-side (single
+ * - `GET /start[?organization=<uuid>][&next=/path][&auto=1]` keeps state, nonce and the PKCE verifier server-side (single
  *   use, 10 minutes), gives the browser only a random flow id in an httpOnly cookie, and redirects to WorkEasy360;
  * - `GET /callback` takes the flow first whatever happens next, compares the state, exchanges the code
  *   (private_key_jwt + PKCE), verifies the ID token, asks the entitlement endpoint, maps the organization to its
@@ -108,7 +117,17 @@ export function workeasy360Router(): Router {
   router.get('/config', (_req, res) => {
     res.set('Cache-Control', 'no-store');
     const runtime = workeasy360();
-    res.json({ data: { enabled: !!runtime, ssoOnly: !!runtime?.settings.ssoOnly, startUrl: runtime ? START_PATH : null } });
+    res.json({
+      data: {
+        enabled: !!runtime,
+        ssoOnly: !!runtime?.settings.ssoOnly,
+        startUrl: runtime ? START_PATH : null,
+        // The cookie both sign-outs leave; while present, a page visit does not start a sign-in by itself.
+        signedOutMarker: runtime ? signedOutMarker() : null,
+        // Linked from the pages for an organization without Booking (not_entitled) or a person without a seat (no_seat).
+        storeUrl: runtime ? runtime.settings.storeUrl : null,
+      },
+    });
   });
 
   function loginPage(code: SsoErrorCode, reason?: string): string {
@@ -116,6 +135,14 @@ export function workeasy360Router(): Router {
     const target = new URL('/login', runtime ? runtime.settings.redirectUri : 'http://localhost/');
     target.searchParams.set('sso_error', code);
     if (reason && DENIAL_REASONS.has(reason)) target.searchParams.set('reason', reason);
+    return runtime ? target.toString() : `${target.pathname}${target.search}`;
+  }
+
+  /** The sign-in page with no error, keeping the page they wanted (a silent start that found no WorkEasy360 sign-in). */
+  function quietLoginPage(returnTo: string | null): string {
+    const runtime = workeasy360();
+    const target = new URL('/login', runtime ? runtime.settings.redirectUri : 'http://localhost/');
+    if (returnTo && RETURN_TO.test(returnTo)) target.searchParams.set('next', returnTo);
     return runtime ? target.toString() : `${target.pathname}${target.search}`;
   }
 
@@ -134,9 +161,15 @@ export function workeasy360Router(): Router {
     const raw = typeof req.query.organization === 'string' ? req.query.organization : '';
     // Only a UUID is forwarded; anything else is dropped and WorkEasy360 shows its own chooser.
     const organizationId = UUID.test(raw) ? raw.toLowerCase() : undefined;
-    const returnTo = typeof req.query.returnTo === 'string' && RETURN_TO.test(req.query.returnTo) ? req.query.returnTo : null;
+    // The page to land on afterwards: `next` (the contract's name) or `returnTo`, a same-site path of the web app only.
+    const wanted = typeof req.query.next === 'string' ? req.query.next : typeof req.query.returnTo === 'string' ? req.query.returnTo : '';
+    const returnTo = RETURN_TO.test(wanted) ? wanted : null;
+    // auto=1: the app started this for a page visit with no session (never for the launcher, never from the sign-in page).
+    // While password sign-in is still on it is silent (prompt=none): someone signed in to WorkEasy360 gets straight in,
+    // anyone else lands back on the sign-in page with nothing to dismiss. SSO-only: a normal sign-in, there is no other way.
+    const silent = req.query.auto === '1' && !organizationId && !runtime.settings.ssoOnly;
     try {
-      const request = await runtime.client.beginLogin({ organizationId });
+      const request = await runtime.client.beginLogin({ organizationId, prompt: silent ? 'none' : undefined });
       const flowId = randomBytes(32).toString('base64url');
       saveLoginFlow(flowId, { state: request.state, nonce: request.nonce, codeVerifier: request.codeVerifier, organizationId: organizationId ?? null, returnTo }, FLOW_TTL_SECONDS);
       res.cookie(flowCookieName(), flowId, { ...flowCookieOptions(), maxAge: FLOW_TTL_SECONDS * 1000 });
@@ -167,8 +200,14 @@ export function workeasy360Router(): Router {
       const value = req.query[name];
       if (typeof value === 'string') query.set(name, value.slice(0, MAX_CODE_LENGTH + 1));
     }
+    const providerError = query.get('error');
+    if (providerError && SILENT_ERRORS.has(providerError)) {
+      // A silent start found no WorkEasy360 sign-in: not a failure, so the sign-in page shows no error.
+      log.info({ code: providerError.slice(0, 64) }, 'silent sign-in found no WorkEasy360 session');
+      res.redirect(303, quietLoginPage(flow?.returnTo ?? null));
+      return;
+    }
     if (!flow) {
-      const providerError = query.get('error');
       if (providerError) { fail(res, PROVIDER_ERRORS[providerError] ?? 'refused', `provider returned ${providerError.slice(0, 64)} without a pending flow`); return; }
       fail(res, 'expired', 'no pending sign-in for this browser');
       return;
@@ -187,10 +226,13 @@ export function workeasy360Router(): Router {
       // Entitlement when the person arrives (integration guide section 7): a denial has a page of its own.
       const access = await entitlements.check(identity.organizationId, { subject: identity.subject, fresh: true });
       if (access.status === 'refused') throw new SignInRefused('access_unverified', 'the provider refused this product\'s client');
-      if (!access.allowed) throw new SignInRefused('not_entitled', `entitlement denied (${access.reason})`, access.reason);
+      if (!access.allowed) {
+        // No seat has a page of its own (ask for a seat); every other denial says the organization does not have Booking.
+        throw new SignInRefused(access.reason === 'no_seat' ? 'no_seat' : 'not_entitled', `entitlement denied (${access.reason})`, access.reason);
+      }
 
       const outcome = provisionSignIn(
-        { issuer: identity.issuer, subject: identity.subject, organizationId: identity.organizationId, organizationName: identity.organizationName, email: identity.email, name: identity.name },
+        { issuer: identity.issuer, subject: identity.subject, organizationId: identity.organizationId, organizationName: identity.organizationName, email: identity.email, name: identity.name, productRole: identity.productRole },
         { defaultRole: settings.defaultRole, provision: settings.provisionOrganizations },
       );
       if (outcome.kind === 'refused') throw new SignInRefused(outcome.code, outcome.detail);
@@ -208,7 +250,9 @@ export function workeasy360Router(): Router {
         idToken: identity.idToken,
       });
       const cfg = securityConfig();
+      // httpOnly, Secure in production, host-only (no Domain): never a .workeasy360.com cookie.
       res.cookie(cfg.cookieName, session.token, { httpOnly: true, secure: cfg.cookieSecure, sameSite: 'lax', path: '/', maxAge: cfg.sessionTtlMs });
+      clearSignedOut(res);
       log.info(
         { userId: outcome.userId, organizationId: outcome.organizationId, organizationCreated: outcome.organizationCreated, userCreated: outcome.userCreated, entitlement: access.status, sid: Boolean(identity.sid) },
         'signed in with WorkEasy360',

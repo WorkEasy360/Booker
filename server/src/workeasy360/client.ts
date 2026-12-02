@@ -10,6 +10,7 @@ import {
   type JWTPayload,
 } from "jose";
 import * as oidc from "openid-client";
+import { readProductRole } from "./roles";
 
 /**
  * The WorkEasy360 Accounts relying party (docs/workeasy360-sso.md), built on
@@ -106,6 +107,11 @@ export interface Workeasy360Identity {
   /** The provider's sign-in, present once a back-channel logout URI is registered. */
   sid?: string | undefined;
   aal?: number | undefined;
+  /**
+   * ADR-078's product_role when it is a well-formed name (roles.ts), else undefined. Used only when the account is
+   * created; organization_roles is never read.
+   */
+  productRole?: string | undefined;
   /** The raw ID token, kept only as id_token_hint for "sign out of WorkEasy360 too". */
   idToken: string;
 }
@@ -297,7 +303,7 @@ export class Workeasy360Client {
 
   // --- the flow -------------------------------------------------------------------
 
-  async beginLogin(options: { organizationId?: string | undefined } = {}): Promise<AuthorizationRequest> {
+  async beginLogin(options: { organizationId?: string | undefined; prompt?: "none" | undefined } = {}): Promise<AuthorizationRequest> {
     const { config } = await this.discover();
     const codeVerifier = oidc.randomPKCECodeVerifier();
     const state = oidc.randomState();
@@ -312,6 +318,9 @@ export class Workeasy360Client {
     };
     // The launcher names the organization the person chose; without it the provider shows its own chooser.
     if (options.organizationId) parameters.organization = options.organizationId;
+    // The automatic start of a page visit with no session: WorkEasy360 answers at once, signed in or login_required,
+    // and never shows a page of its own.
+    if (options.prompt) parameters.prompt = options.prompt;
     return { url: oidc.buildAuthorizationUrl(config, parameters), state, nonce, codeVerifier };
   }
 
@@ -422,6 +431,7 @@ export class Workeasy360Client {
       organizationName,
       sid,
       aal: typeof payload.aal === "number" ? payload.aal : undefined,
+      productRole: readProductRole(payload.product_role),
       idToken,
     };
   }

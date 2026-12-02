@@ -40,6 +40,10 @@ export interface IdTokenTampering {
   /** Sign with a key that is not in the key set. */
   foreignKey?: boolean;
   typ?: string;
+  /** Lifetime in seconds from now; negative: already expired. */
+  expiresIn?: number;
+  /** A kid in the header that the key set does not have (signed with the real key). */
+  kid?: string;
   /** Extra or replaced claims. */
   claims?: Record<string, unknown>;
 }
@@ -288,14 +292,16 @@ export class FakeWorkeasy360 {
       ...tampering.claims,
     };
     const signer = tampering.foreignKey ? this.foreign : this.signer;
+    const lifetime = tampering.expiresIn ?? 300;
+    const issued = lifetime < 0 ? now + lifetime - 60 : now;
     return new SignJWT(claims)
-      .setProtectedHeader({ alg: signer.alg, kid: signer.kid, typ: "JWT" })
+      .setProtectedHeader({ alg: signer.alg, kid: tampering.kid ?? signer.kid, typ: "JWT" })
       .setIssuer(tampering.issuer ?? this.issuer)
       .setSubject(person.sub)
       .setAudience(tampering.audience ?? pending.clientId)
-      .setIssuedAt(now)
-      .setNotBefore(now)
-      .setExpirationTime(now + 300)
+      .setIssuedAt(issued)
+      .setNotBefore(issued)
+      .setExpirationTime(now + lifetime)
       .setJti(randomUUID())
       .sign(signer.key);
   }

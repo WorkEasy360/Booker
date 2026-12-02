@@ -11,6 +11,8 @@ export default defineConfig({
   },
   server: {
     proxy: {
+      // The WorkEasy360 automatic sign-in setup document (served by the API at the site root).
+      '/.well-known/workeasy360-sso': { target: 'http://localhost:3001', changeOrigin: true },
       '/api': {
         target: 'http://localhost:3001',
         changeOrigin: true,

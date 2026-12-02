@@ -24,7 +24,8 @@
     "email:test": "tsx scripts/email-test.ts",
     "mail:catcher": "node scripts/mail-catcher.mjs",
     "test:email": "node scripts/email-flows.mjs",
-    "test:smoke": "node scripts/smoke-production.mjs"
+    "test:smoke": "node scripts/smoke-production.mjs",
+    "demo": "tsx src/db/demo-clinic.ts"
   },
   "dependencies": {
     "@types/cookie-parser": "^1.4.10",
@@ -41,7 +42,7 @@
     "nanoid": "^3.3.7",
     "nodemailer": "^10.2.0",
     "openid-client": "6.8.8",
-    "zod": "^3.23.8"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",

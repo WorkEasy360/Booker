@@ -1,12 +1,13 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import {
-  login as apiLogin, loginSecondStep, signup as apiSignup, logout as apiLogout, getMe, SESSION_EXPIRED_EVENT, ApiError,
+  login as apiLogin, loginSecondStep, signup as apiSignup, logout as apiLogout, getMe, SESSION_EXPIRED_EVENT, ACCESS_ENDED_EVENT, ApiError,
   type AuthUser, type SecondFactor,
 } from '@/api/client';
 
 /** Signed in, or the password was right and a second step is needed (two-factor sign-in). */
 export type LoginOutcome = { user: AuthUser } | { twoFactor: { challenge: string; expiresAt: string } };
 import { hasPermission, type Permission } from '@/lib/permissions';
+import { clearAutoStart, tabStorage } from '@/lib/workeasy360';
 
 interface AuthContextValue {
   user: AuthUser | null;
@@ -14,14 +15,16 @@ interface AuthContextValue {
   /** Set when the session could not be checked for a reason other than being signed out. */
   connectionError: string | null;
   retrySession: () => void;
-  login: (email: string, password: string) => Promise<LoginOutcome>;
+  /** Updates the signed-in person in place (for example after a new profile photo). */
+  updateUser: (changes: Partial<AuthUser>) => void;
+  login: (email: string, password: string, remember?: boolean) => Promise<LoginOutcome>;
   /** Finishes a two-factor sign-in with a code from the authenticator app or a recovery code. */
-  completeTwoFactor: (challenge: string, factor: SecondFactor) => Promise<AuthUser>;
+  completeTwoFactor: (challenge: string, factor: SecondFactor, remember?: boolean) => Promise<AuthUser>;
   /** Asks for a sign-up confirmation email; does not sign in. Resolves to the message to show. */
   signup: (data: { name: string; email: string; company: string; password: string; confirmPassword: string }) => Promise<string>;
   /** For flows that sign the user in themselves (accepting an invitation). */
   signedIn: (user: AuthUser) => void;
-  /** Signs out of WorkeasyBooking; with `workeasy360`, then also of WorkEasy360 (the browser goes there to confirm). */
+  /** Signs out of WorkEasy360 Booking; with `workeasy360`, then also of WorkEasy360 (the browser goes there to confirm). */
   logout: (options?: { workeasy360?: boolean }) => Promise<void>;
   /** Whether the signed-in user holds a permission (display only; the server enforces it). */
   can: (permission: Permission) => boolean;
@@ -58,12 +61,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const onExpired = () => setUser(null);
+    // WorkEasy360 ended the organization's access mid-session: the app shows one page explaining it (RequireAuth).
+    const onAccessEnded = (e: Event) => {
+      const reason = (e as CustomEvent<string | null>).detail ?? 'not_entitled';
+      setUser(u => (u ? { ...u, workeasy360: { signedIn: u.workeasy360?.signedIn ?? false, access: { allowed: false, writeAllowed: false, reason } } } : u));
+    };
     window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
-    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    window.addEventListener(ACCESS_ENDED_EVENT, onAccessEnded);
+    return () => {
+      window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+      window.removeEventListener(ACCESS_ENDED_EVENT, onAccessEnded);
+    };
   }, []);
 
-  const login = useCallback(async (email: string, password: string): Promise<LoginOutcome> => {
-    const res = await apiLogin(email, password);
+  // A session (from any sign-in) clears the automatic-start loop guard, so a later lost session may start one at once.
+  useEffect(() => { if (user) clearAutoStart(tabStorage()); }, [user]);
+
+  const login = useCallback(async (email: string, password: string, remember = true): Promise<LoginOutcome> => {
+    const res = await apiLogin(email, password, remember);
     if (res.twoFactorRequired) return { twoFactor: { challenge: res.challenge, expiresAt: res.expiresAt } };
     // The server sets the HttpOnly we360_session cookie on login.
     // We only store the user profile in React state (never in localStorage).
@@ -71,8 +86,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { user: res.user };
   }, []);
 
-  const completeTwoFactor = useCallback(async (challenge: string, factor: SecondFactor) => {
-    const { user: u } = await loginSecondStep(challenge, factor);
+  const completeTwoFactor = useCallback(async (challenge: string, factor: SecondFactor, remember = true) => {
+    const { user: u } = await loginSecondStep(challenge, factor, remember);
     setUser(u);
     return u;
   }, []);
@@ -84,6 +99,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signedIn = useCallback((u: AuthUser) => { setUser(u); setConnectionError(null); }, []);
+  const updateUser = useCallback((changes: Partial<AuthUser>) => setUser(u => (u ? { ...u, ...changes } : u)), []);
 
   const logout = useCallback(async (options: { workeasy360?: boolean } = {}) => {
     const result = await apiLogout(options).catch(() => null /* ignore network errors on logout */);
@@ -100,7 +116,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const can = useCallback((permission: Permission) => hasPermission(user?.permissions, permission), [user]);
 
   return (
-    <AuthContext.Provider value={{ user, isLoading, connectionError, retrySession, login, completeTwoFactor, signup, signedIn, logout, can }}>
+    <AuthContext.Provider value={{ user, isLoading, connectionError, retrySession, updateUser, login, completeTwoFactor, signup, signedIn, logout, can }}>
       {children}
     </AuthContext.Provider>
   );

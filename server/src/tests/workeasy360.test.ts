@@ -207,7 +207,7 @@ describe('WorkEasy360 sign-in: the happy path', () => {
 
   it('serves the sign-in page its settings', async () => {
     const res = await request(A.app).get('/api/auth/workeasy360/config');
-    expect(res.body.data).toEqual({ enabled: true, ssoOnly: false, startUrl: '/api/auth/workeasy360/start' });
+    expect(res.body.data).toEqual({ enabled: true, ssoOnly: false, startUrl: '/api/auth/workeasy360/start', signedOutMarker: 'we360_signed_out', storeUrl: 'https://store.workeasy360.com' });
   });
 });
 
@@ -491,7 +491,7 @@ describe('WorkEasy360 back-channel logout', () => {
 });
 
 describe('signing out', () => {
-  it('ends only the WorkeasyBooking session, or also returns WorkEasy360\'s end_session_endpoint', async () => {
+  it('ends only the WorkEasy360 Booking session, or also returns WorkEasy360\'s end_session_endpoint', async () => {
     newPerson();
     const plain = await signIn(A.app);
     const out = await request(A.app).post('/api/auth/logout').set('Cookie', plain.session!).set('Origin', APP);
@@ -636,7 +636,7 @@ describe('configuration', () => {
     newPerson();
     const { session } = await signIn(A.app);
     const off = load({});
-    expect((await request(off.app).get('/api/auth/workeasy360/config')).body.data).toEqual({ enabled: false, ssoOnly: false, startUrl: null });
+    expect((await request(off.app).get('/api/auth/workeasy360/config')).body.data).toEqual({ enabled: false, ssoOnly: false, startUrl: null, signedOutMarker: null, storeUrl: null });
     expect((await request(off.app).get('/api/auth/workeasy360/start')).status).toBe(404);
     expect((await me(off.app, session!)).status).toBe(401);
     off.db.close();
@@ -656,6 +656,11 @@ describe('configuration', () => {
     expect(bad({ WORKEASY360_REDIRECT_URI: `${APP}/elsewhere` })).toThrow(/must point at \/api\/auth\/workeasy360\/callback/);
     expect(bad({ WORKEASY360_SCOPES: 'openid profile' })).toThrow(/must include openid and email/);
     expect(bad({ WORKEASY360_PRIVATE_KEY: 'not a key' })).toThrow(/not a readable PEM/);
+    // The platform's credential id rule, and a Store link that is a real https address.
+    expect(bad({ WORKEASY360_KEY_ID: 'k1' })).toThrow(/WORKEASY360_KEY_ID must be 4-64/);
+    expect(bad({ WORKEASY360_KEY_ID: 'kid with spaces' })).toThrow(/WORKEASY360_KEY_ID must be 4-64/);
+    expect(bad({ WORKEASY360_STORE_URL: 'not a url' })).toThrow(/WORKEASY360_STORE_URL must be an absolute URL/);
+    expect(bad({ WORKEASY360_STORE_URL: 'http://store.example.test' })).toThrow(/WORKEASY360_STORE_URL must use https/);
     expect(() => readWorkeasy360Config({ WORKEASY360_SSO_ONLY: 'true' })).toThrow(/SSO_ONLY=true needs/);
     // Loopback is 127.0.0.0/8, localhost and ::1, as the platform defines it: a local run may give the app 127.0.0.33.
     const alias = 'http://127.0.0.33:8333';
@@ -667,5 +672,247 @@ describe('configuration', () => {
       expect(bad({ WORKEASY360_POST_LOGOUT_REDIRECT_URI: `http://${host}/login` })).toThrow(/must use https/);
     }
     expect(bad({ NODE_ENV: 'production', WORKEASY360_ISSUER: 'https://accounts.workeasy360.com', WORKEASY360_REDIRECT_URI: `${alias}/api/auth/workeasy360/callback` })).toThrow(/WORKEASY360_REDIRECT_URI must use https/);
+  });
+});
+
+// ─── Unified Account (ADR-074, ADR-078, one-login): expiry and kid, product roles, automatic sign-in, setup document ───
+
+/** The browser flow from an explicit start address (signIn() above starts with ?organization= only). */
+async function flowFrom(app: Express, query: Record<string, string>) {
+  const start = await request(app).get('/api/auth/workeasy360/start').query(query);
+  expect(start.status).toBe(302);
+  const authorize = new URL(start.headers.location as string);
+  const back = await fetch(authorize, { redirect: 'manual' });
+  const location = new URL(back.headers.get('location') ?? '');
+  const callback = await request(app).get(`/api/auth/workeasy360/callback${location.search}`).set('Cookie', cookieFrom(start, 'we360_w360_flow')!);
+  return { start, authorize, callback, session: cookieFrom(callback, 'we360_session') };
+}
+
+/** The Set-Cookie line for `name`, including one that clears it. */
+function setCookieLine(res: { headers: Record<string, unknown> }, name: string): string | undefined {
+  const raw = res.headers['set-cookie'];
+  const list = Array.isArray(raw) ? raw as string[] : raw ? [raw as string] : [];
+  return list.find(c => c.startsWith(`${name}=`));
+}
+
+describe('ID token: expiry and key id', () => {
+  it('refuses an expired ID token, and one whose kid is not in the key set (signed with the real key)', async () => {
+    for (const tampering of [{ expiresIn: -120 }, { kid: 'kid-not-in-the-key-set' }]) {
+      newPerson();
+      fake.tampering = tampering;
+      const { callback, session } = await signIn(A.app);
+      expect([JSON.stringify(tampering), ssoError(callback)]).toEqual([JSON.stringify(tampering), 'invalid_token']);
+      expect(session).toBeUndefined();
+    }
+  });
+});
+
+describe('product_role (ADR-078): mapped once, when the account is created', () => {
+  async function joinWith(organizationId: string, claims: Record<string, unknown>) {
+    newPerson(organizationId);
+    fake.tampering = { claims };
+    const { callback, session } = await signIn(A.app);
+    expect(ssoError(callback)).toBeNull();
+    const res = await me(A.app, session!);
+    return { role: res.body.data.role as string, id: res.body.data.id as string, person: { ...fake.person } };
+  }
+
+  it('makes the person who creates the business its Owner whatever the claim says, and maps everyone after', async () => {
+    const org = randomUUID();
+    expect((await joinWith(org, { product_role: 'viewer' })).role).toBe('admin');
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ product_role: 'admin' }, 'manager'], // Booking's admin is the Owner, which only the creator gets
+      [{ product_role: 'manager' }, 'manager'],
+      [{ product_role: 'member' }, 'staff'],
+      [{ product_role: 'viewer' }, 'staff'],
+      [{ product_role: 'staff' }, 'staff'],
+      [{ product_role: 'receptionist' }, 'staff'], // unknown: WORKEASY360_DEFAULT_ROLE
+      [{}, 'staff'], // absent: WORKEASY360_DEFAULT_ROLE
+      [{ product_role: 'owner' }, 'staff'], // attempts to get Owner or platform rights
+      [{ product_role: 'super_admin' }, 'staff'],
+      [{ product_role: 'platform' }, 'staff'],
+      [{ product_role: 'Admin' }, 'staff'], // not the claim's shape: treated as absent
+      [{ product_role: 'a' }, 'staff'],
+      [{ product_role: 'x'.repeat(33) }, 'staff'],
+      [{ product_role: ['admin'] }, 'staff'],
+      [{ product_role: 'constructor' }, 'staff'], // never a prototype member
+      [{ organization_roles: ['owner', 'admin'] }, 'staff'], // never read
+    ];
+    for (const [claims, role] of cases) {
+      expect([JSON.stringify(claims), (await joinWith(org, claims)).role]).toEqual([JSON.stringify(claims), role]);
+    }
+  });
+
+  it('applies the role when the account is created only: a returning person keeps the role given here', async () => {
+    const org = randomUUID();
+    await joinWith(org, {});
+    const joined = await joinWith(org, { product_role: 'member' });
+    expect(joined.role).toBe('staff');
+
+    // WorkEasy360 now sends admin for the same person: no re-sync at sign-in.
+    fake.person = { ...joined.person, sid: randomUUID() };
+    fake.tampering = { claims: { product_role: 'admin' } };
+    const again = await signIn(A.app);
+    expect((await me(A.app, again.session!)).body.data.role).toBe('staff');
+
+    // An Owner here changes it; a later sign-in does not change it back.
+    A.store.setRole(joined.id, 'manager', 'test');
+    fake.person = { ...joined.person, sid: randomUUID() };
+    fake.tampering = { claims: { product_role: 'viewer' } };
+    const third = await signIn(A.app);
+    expect((await me(A.app, third.session!)).body.data.role).toBe('manager');
+  });
+
+  it('uses WORKEASY360_DEFAULT_ROLE for an absent or unknown claim and never maps any claim to Owner', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const roles = require('../workeasy360/roles') as typeof import('../workeasy360/roles');
+    expect(roles.roleForNewMember(undefined, 'manager')).toBe('manager');
+    expect(roles.roleForNewMember(roles.readProductRole('chef'), 'manager')).toBe('manager');
+    expect(roles.roleForNewMember(roles.readProductRole('viewer'), 'manager')).toBe('staff');
+    expect(roles.roleForNewMember(roles.readProductRole('admin'), 'staff')).toBe('manager');
+    expect([...roles.PRODUCT_ROLE_MAPPING.values()]).not.toContain('admin');
+    for (const ok of ['admin', 'm1', 'a_b', 'x'.repeat(32)]) expect(roles.readProductRole(ok)).toBe(ok);
+    for (const bad of ['', 'a', '1admin', '_admin', 'Admin', 'ad-min', 'x'.repeat(33), 7, null, undefined, {}]) expect(roles.readProductRole(bad)).toBeUndefined();
+  });
+});
+
+describe('automatic sign-in on a page visit (one login): silent start, next, sign-out marker', () => {
+  it('starts silently (prompt=none) and, when WorkEasy360 has no session, lands on the sign-in page with no error', async () => {
+    newPerson();
+    const start = await request(A.app).get('/api/auth/workeasy360/start').query({ auto: '1', next: '/customers' });
+    const authorize = new URL(start.headers.location as string);
+    expect(authorize.searchParams.get('prompt')).toBe('none');
+    fake.authorizeError = 'login_required';
+    const back = await fetch(authorize, { redirect: 'manual' });
+    const location = new URL(back.headers.get('location') ?? '');
+    const callback = await request(A.app).get(`/api/auth/workeasy360/callback${location.search}`).set('Cookie', cookieFrom(start, 'we360_w360_flow')!);
+    expect(callback.status).toBe(303);
+    expect(callback.headers.location).toBe(`${APP}/login?next=%2Fcustomers`);
+    expect(ssoError(callback)).toBeNull();
+    expect(cookieFrom(callback, 'we360_session')).toBeUndefined();
+  });
+
+  it('signs straight in when WorkEasy360 has a session, landing on the page asked for', async () => {
+    newPerson();
+    const { authorize, callback, session } = await flowFrom(A.app, { auto: '1', next: '/customers' });
+    expect(authorize.searchParams.get('prompt')).toBe('none');
+    expect(callback.headers.location).toBe(`${APP}/customers`);
+    expect(session).toBeDefined();
+  });
+
+  it('never starts the launcher silently, and keeps only a same-site page of the app as next', async () => {
+    const org = randomUUID();
+    const launcher = await request(A.app).get('/api/auth/workeasy360/start').query({ organization: org, auto: '1' });
+    const authorize = new URL(launcher.headers.location as string);
+    expect(authorize.searchParams.get('organization')).toBe(org);
+    expect(authorize.searchParams.get('prompt')).toBeNull();
+
+    for (const next of ['//evil.example', 'https://evil.example/x', '/api/auth/me', 'customers', '/x?y=1']) {
+      newPerson();
+      const { callback } = await flowFrom(A.app, { next });
+      expect([next, callback.headers.location]).toEqual([next, `${APP}/`]);
+    }
+    newPerson();
+    expect((await flowFrom(A.app, { returnTo: '/appointments' })).callback.headers.location).toBe(`${APP}/appointments`);
+  });
+
+  it('both sign-outs leave the signed-out marker (readable, host-only); a WorkEasy360 or password sign-in clears it', async () => {
+    newPerson();
+    const first = await signIn(A.app);
+    const out = await request(A.app).post('/api/auth/logout').set('Cookie', first.session!).set('Origin', APP);
+    const marker = setCookieLine(out, 'we360_signed_out')!;
+    expect(marker).toMatch(/^we360_signed_out=1;/);
+    expect(marker).not.toMatch(/HttpOnly/i);
+    expect(marker).not.toMatch(/Domain=/i);
+    expect(marker).toMatch(/Path=\//);
+
+    const second = await signIn(A.app);
+    expect(setCookieLine(second.callback, 'we360_signed_out')).toMatch(/^we360_signed_out=;.*Expires=Thu, 01 Jan 1970/);
+    const everywhere = await request(A.app).post('/api/auth/logout?workeasy360=1').set('Cookie', second.session!).set('Origin', APP);
+    expect(setCookieLine(everywhere, 'we360_signed_out')).toMatch(/^we360_signed_out=1;/);
+
+    const email = `marker-${randomUUID().slice(0, 6)}@example.test`;
+    const password = await passwordSignUp(A, { name: 'Marker Owner', email, company: 'Marker Co', password: 'StrongPass123' });
+    expect(password.status).toBe(200);
+    expect(setCookieLine(password, 'we360_signed_out')).toMatch(/^we360_signed_out=;/);
+  });
+});
+
+describe('no seat and no product: their own refusals, with the Store', () => {
+  it('shows product_no_seat as no_seat, and an entitlement denial for want of a seat the same way', async () => {
+    newPerson();
+    fake.authorizeError = 'product_no_seat';
+    expect(ssoError((await signIn(A.app)).callback)).toBe('no_seat');
+
+    const person = newPerson();
+    fake.entitlement = (organizationId) => ({
+      status: 200,
+      body: { decision: 'deny', reason: 'no_seat', product_code: fake.productCode, organization_id: organizationId, write_allowed: false, revalidate_after: 60 },
+    });
+    const { callback, session } = await signIn(A.app, { organization: person.organizationId });
+    expect(ssoError(callback)).toBe('no_seat');
+    expect(new URL(callback.headers.location as string).searchParams.get('reason')).toBe('no_seat');
+    expect(session).toBeUndefined();
+  });
+});
+
+describe('automatic setup: GET /.well-known/workeasy360-sso (ADR-074 section 3)', () => {
+  const PATH = '/.well-known/workeasy360-sso';
+
+  it('names the integration on the app\'s own origin and publishes the public key only', async () => {
+    const res = await request(A.app).get(PATH);
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    const doc = res.body;
+    expect(doc).toMatchObject({
+      schema: 'workeasy360-sso/1',
+      connector: { name: 'workeasy360-booking-express', version: '1.0.0' },
+      product_code: 'workeasy_booking',
+      client_id: CLIENT_ID,
+      issuer: fake.issuer,
+      token_endpoint_auth_method: 'private_key_jwt',
+      launch_url: `${APP}/api/auth/workeasy360/start`,
+      redirect_uris: [CALLBACK],
+      post_logout_redirect_uris: [`${APP}/login`],
+      backchannel_logout_uri: `${APP}${BACKCHANNEL}`,
+    });
+    expect(doc.proof).toBeUndefined();
+    expect(doc.jwks.keys).toHaveLength(1);
+    const [key] = doc.jwks.keys;
+    expect(key).toMatchObject({ kty: 'EC', crv: 'P-256', kid: keys.keyId, alg: 'ES256', use: 'sig' });
+    for (const secret of ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k']) expect(key[secret]).toBeUndefined();
+    // It is the public half of the configured private key, nothing else.
+    const { createPrivateKey, createPublicKey } = await import('crypto');
+    const expected = createPublicKey(createPrivateKey(keys.privateKeyPem)).export({ format: 'jwk' }) as Record<string, string>;
+    expect([key.x, key.y]).toEqual([expected.x, expected.y]);
+    expect(JSON.stringify(doc)).not.toContain('PRIVATE KEY');
+  });
+
+  it('with ?challenge= adds a proof signed with the private key: typ, kid, iss = sub = client id, aud <issuer>/sso-setup, 120 s', async () => {
+    const challenge = `ch-${randomUUID()}`;
+    const res = await request(A.app).get(PATH).query({ challenge });
+    expect(res.status).toBe(200);
+    const { jwtVerify, importJWK, decodeProtectedHeader } = await import('jose');
+    expect(decodeProtectedHeader(res.body.proof)).toMatchObject({ typ: 'w360-sso-setup+jwt', kid: keys.keyId, alg: 'ES256' });
+    const { payload } = await jwtVerify(res.body.proof, await importJWK(res.body.jwks.keys[0], 'ES256'), {
+      issuer: CLIENT_ID, subject: CLIENT_ID, audience: `${fake.issuer}/sso-setup`, typ: 'w360-sso-setup+jwt',
+    });
+    expect(payload.nonce).toBe(challenge);
+    expect((payload.exp as number) - (payload.iat as number)).toBe(120);
+    expect(payload.jti).toBeTruthy();
+    // Never usable as a client assertion: its audience is not the token endpoint.
+    expect(payload.aud).not.toBe(fake.tokenEndpoint);
+  });
+
+  it('refuses a malformed challenge, and is not found until WorkEasy360 sign-in is configured', async () => {
+    for (const challenge of ['short', 'has space here', '<script>x</script>', 'x'.repeat(257)]) {
+      const res = await request(A.app).get(PATH).query({ challenge });
+      expect([challenge.slice(0, 20), res.status, res.body.error]).toEqual([challenge.slice(0, 20), 400, 'invalid_challenge']);
+    }
+    const off = load({});
+    const res = await request(off.app).get(PATH);
+    expect(res.status).toBe(404);
+    expect(res.headers['cache-control']).toBe('no-store');
+    off.db.close();
   });
 });

@@ -1,6 +1,6 @@
 // This module builds and exports the router; its small route guards below reload with the whole file in development.
 /* eslint-disable react-refresh/only-export-components */
-import React, { lazy, Suspense } from 'react';
+import React, { lazy, Suspense, useEffect } from 'react';
 import { createBrowserRouter, Navigate, Outlet, Link, useLocation } from 'react-router-dom';
 import NotFoundPage from '@/pages/NotFoundPage';
 import RouteErrorPage from '@/pages/RouteErrorPage';
@@ -11,9 +11,39 @@ import { BrandedLoader, ProductLogo } from '@/components/brand';
 import { useAuth } from '@/contexts/AuthContext';
 import { canOpen, homePath } from '@/lib/permissions';
 import { PRODUCT_NAME } from '@/lib/brand';
+import { useWorkeasy360Config } from '@/hooks/useWorkeasy360Config';
+import { isUuid, lastAutoStart, recordAutoStart, shouldAutoStart, tabStorage, workeasy360StartUrl } from '@/lib/workeasy360';
+import AccessEndedPage from '@/features/auth/AccessEndedPage';
 
+/**
+ * Pages that need a session. With WorkEasy360 sign-in on (docs/workeasy360-sso.md, "Automatic sign-in"):
+ * - the launcher's ?organization=<uuid> always starts a sign-in for that organization;
+ * - a visit with no session starts one by itself (one login across products), except after a sign-out of this product
+ *   (the marker) or within 60 s of the last automatic start (the loop guard); then, as without WorkEasy360, the sign-in
+ *   page. API calls are never redirected: only this guard starts a sign-in.
+ */
 function RequireAuth() {
   const { user, isLoading, connectionError, retrySession } = useAuth();
+  const location = useLocation();
+  const w360 = useWorkeasy360Config();
+  const organization = new URLSearchParams(location.search).get('organization');
+  const launch = w360?.enabled && w360.startUrl && isUuid(organization)
+    ? workeasy360StartUrl(w360.startUrl, location.pathname, { organization })
+    : null;
+  const autoStart = !launch && !isLoading && !user && !connectionError && w360?.startUrl && shouldAutoStart({
+    config: w360, pathname: location.pathname, cookie: document.cookie, protocol: window.location.protocol,
+    now: Date.now(), lastAttempt: lastAutoStart(tabStorage()),
+  }) ? workeasy360StartUrl(w360.startUrl, location.pathname, { auto: true }) : null;
+
+  useEffect(() => {
+    if (launch) { window.location.assign(launch); return; }
+    if (autoStart) {
+      recordAutoStart(tabStorage(), Date.now());
+      window.location.assign(autoStart);
+    }
+  }, [launch, autoStart]);
+
+  if (launch || autoStart) return <BrandedLoader />;
   if (isLoading) return <BrandedLoader />;
   if (connectionError && !user) {
     return (
@@ -25,7 +55,13 @@ function RequireAuth() {
       </div>
     );
   }
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) {
+    // Wait for the WorkEasy360 settings before choosing, so the sign-in page does not flash before a sign-in starts.
+    if (w360 === undefined) return <BrandedLoader />;
+    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  }
+  // WorkEasy360 ended the organization's access: one page explains it (Store / Try again / Sign out).
+  if (user.workeasy360?.access && !user.workeasy360.access.allowed) return <AccessEndedPage reason={user.workeasy360.access.reason} />;
   return <Outlet />;
 }
 
@@ -50,6 +86,21 @@ function PermissionGate() {
     </div>
   );
 }
+
+/** Addresses of screens that V4 removed or merged into the four menus. */
+const LEGACY_REDIRECTS: Array<[string, string]> = [
+  ['dashboard', '/appointments'],
+  ['my-space', '/appointments'],
+  ['calendar', '/appointments?view=calendar'],
+  ['reports', '/appointments'],
+  ['workspaces/*', '/appointments'],
+  ['resources/*', '/appointments'],
+  ['services/*', '/settings/services'],
+  ['staff/*', '/settings/team'],
+  ['booking-pages/*', '/settings/public-booking'],
+  ['notifications', '/settings/notifications'],
+  ['integrations', '/settings/integrations'],
+];
 
 function L(factory: () => Promise<{ default: React.ComponentType }>) {
   const Component = lazy(factory);
@@ -84,80 +135,39 @@ export const router = createBrowserRouter([
          errorElement: <RouteErrorPage variant="shell" />,
          children: [
           { index: true, element: <HomeRedirect /> },
-          { path: 'dashboard',     element: L(() => import('@/features/dashboard/DashboardPage')) },
-          { path: 'my-space',      element: L(() => import('@/features/my-space/MySpacePage')) },
+          // Four main menus: Appointments (home), Availability, Customers, Settings.
           {
             path: 'appointments',
             children: [
               { index: true, element: L(() => import('@/features/appointments/AppointmentsPage')) },
               { path: 'new',              element: L(() => import('@/features/appointments/NewAppointmentPage')) },
               { path: ':id',              element: L(() => import('@/features/appointments/AppointmentDetailPage')) },
+              { path: ':id/edit',         element: L(() => import('@/features/appointments/NewAppointmentPage')) },
               { path: ':id/reschedule',   element: L(() => import('@/features/appointments/ReschedulePage')) },
             ],
           },
-          { path: 'calendar', element: L(() => import('@/features/calendar/CalendarPage')) },
-          {
-            path: 'workspaces',
-            children: [
-              { index: true, element: L(() => import('@/features/workspaces/WorkspacesPage')) },
-              { path: 'new',      element: L(() => import('@/features/workspaces/WorkspaceFormPage')) },
-              { path: ':id',      element: L(() => import('@/features/workspaces/WorkspaceDetailPage')) },
-              { path: ':id/edit', element: L(() => import('@/features/workspaces/WorkspaceFormPage')) },
-            ],
-          },
-          {
-            path: 'services',
-            children: [
-              { index: true, element: L(() => import('@/features/services/ServicesPage')) },
-              { path: 'new',      element: L(() => import('@/features/services/ServiceFormPage')) },
-              { path: ':id',      element: L(() => import('@/features/services/ServiceDetailPage')) },
-              { path: ':id/edit', element: L(() => import('@/features/services/ServiceFormPage')) },
-            ],
-          },
-          {
-            path: 'staff',
-            children: [
-              { index: true, element: L(() => import('@/features/staff/StaffPage')) },
-              { path: 'new',      element: L(() => import('@/features/staff/StaffFormPage')) },
-              { path: ':id',      element: L(() => import('@/features/staff/StaffProfilePage')) },
-              { path: ':id/edit', element: L(() => import('@/features/staff/StaffFormPage')) },
-            ],
-          },
-          {
-            path: 'resources',
-            children: [
-              { index: true, element: L(() => import('@/features/resources/ResourcesPage')) },
-              { path: 'new',      element: L(() => import('@/features/resources/ResourceFormPage')) },
-              { path: ':id',      element: L(() => import('@/features/resources/ResourceDetailPage')) },
-              { path: ':id/edit', element: L(() => import('@/features/resources/ResourceFormPage')) },
-            ],
-          },
+          { path: 'availability', element: L(() => import('@/features/availability/AvailabilityPage')) },
           {
             path: 'customers',
             children: [
               { index: true, element: L(() => import('@/features/customers/CustomersPage')) },
-              { path: 'new',  element: L(() => import('@/features/customers/CustomerFormPage')) },
-              { path: ':id',  element: L(() => import('@/features/customers/CustomerDetailPage')) },
+              { path: 'new',      element: L(() => import('@/features/customers/CustomerFormPage')) },
+              { path: ':id',      element: L(() => import('@/features/customers/CustomerDetailPage')) },
+              { path: ':id/edit', element: L(() => import('@/features/customers/CustomerFormPage')) },
             ],
           },
-          {
-            path: 'booking-pages',
-            children: [
-              { index: true, element: L(() => import('@/features/booking-pages/BookingPagesPage')) },
-              { path: 'new',  element: L(() => import('@/features/booking-pages/BookingPageEditor')) },
-              { path: ':id',  element: L(() => import('@/features/booking-pages/BookingPageEditor')) },
-            ],
-          },
-          { path: 'notifications', element: L(() => import('@/features/notifications/NotificationsPage')) },
-          { path: 'integrations',  element: L(() => import('@/features/integrations/IntegrationsPage')) },
-          { path: 'reports',       element: L(() => import('@/features/reports/ReportsPage')) },
           {
             path: 'settings',
             children: [
               { index: true, element: L(() => import('@/features/settings/SettingsPage')) },
               { path: ':tab', element: L(() => import('@/features/settings/SettingsPage')) },
+              { path: ':tab/*', element: L(() => import('@/features/settings/SettingsPage')) },
             ],
           },
+          // Account menu: My Account (shared profile and security).
+          { path: 'account', element: L(() => import('@/features/account/MyAccountPage')) },
+          // Earlier addresses of removed or merged screens keep working.
+          ...LEGACY_REDIRECTS.map(([from, to]) => ({ path: from, element: <Navigate to={to} replace /> })),
          ],
         }],
       },

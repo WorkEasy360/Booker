@@ -61,11 +61,11 @@ export async function workeasy360Gate(req: { method: string; originalUrl: string
   const access = await accessFor(user);
   if (!access) return false;
   if (access.status === 'refused') {
-    res.status(403).json({ error: 'WorkeasyBooking cannot confirm your access with WorkEasy360 right now. Try again in a few minutes.', code: 'WORKEASY360_ACCESS_UNVERIFIED' });
+    res.status(403).json({ error: 'WorkEasy360 Booking cannot confirm your access with WorkEasy360 right now. Try again in a few minutes.', code: 'WORKEASY360_ACCESS_UNVERIFIED' });
     return true;
   }
   if (!access.allowed) {
-    res.status(403).json({ error: 'Your organization’s access to WorkeasyBooking has ended.', code: 'WORKEASY360_ACCESS_ENDED', reason: access.reason });
+    res.status(403).json({ error: 'Your organization’s access to WorkEasy360 Booking has ended.', code: 'WORKEASY360_ACCESS_ENDED', reason: access.reason });
     return true;
   }
   // Changes to the person's own sign-in (sign out other sessions, two-factor) are not changes to the business.

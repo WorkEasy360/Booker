@@ -9,6 +9,21 @@ import { isIPv4 } from 'net';
 export const CALLBACK_PATH = '/api/auth/workeasy360/callback';
 export const BACKCHANNEL_PATH = '/api/auth/workeasy360/backchannel-logout';
 export const START_PATH = '/api/auth/workeasy360/start';
+/** The automatic sign-in setup document Super Admin reads (ADR-074 section 3). */
+export const WELL_KNOWN_PATH = '/.well-known/workeasy360-sso';
+/** The WorkEasy360 Store, offered when an organization does not have Booking or a person has no seat (ADR-065). */
+export const DEFAULT_STORE_URL = 'https://store.workeasy360.com';
+/** The platform's rule for a credential id (kid): 4-64 letters, digits and . _ : - */
+const KEY_ID = /^[A-Za-z0-9._:-]{4,64}$/;
+
+/**
+ * The signed-out marker: set by both sign-outs, cleared by a sign-in. While it is there, a page visit without a session
+ * does not start a WorkEasy360 sign-in by itself (docs/workeasy360-sso.md, "Automatic sign-in"). It grants nothing,
+ * so the app may read it. __Host- in production: only this exact host can set it, so a sibling site cannot plant one.
+ */
+export function signedOutMarkerName(production: boolean): string {
+  return production ? '__Host-we360_signed_out' : 'we360_signed_out';
+}
 
 export type JoinRole = 'staff' | 'manager';
 
@@ -30,8 +45,8 @@ export interface Workeasy360Settings {
   defaultRole: JoinRole;
   /** Whether a WorkEasy360 organization's first sign-in creates its business here. */
   provisionOrganizations: boolean;
-  /** "Get WorkeasyBooking" link on the no-access message. */
-  purchaseUrl: string;
+  /** The WorkEasy360 Store, linked from the pages for an organization without Booking or a person without a seat. */
+  storeUrl: string;
   /** Plain-http provider endpoints, for a loopback provider outside production only. */
   allowInsecureRequests: boolean;
 }
@@ -96,7 +111,7 @@ export function readWorkeasy360Config(env: NodeJS.ProcessEnv = process.env): Wor
   if (missing.length) errors.push(`set all of the WorkEasy360 sign-in settings or none; missing: ${missing.join(', ')}`);
 
   let issuerUrl: URL | null = null;
-  try { issuerUrl = new URL(issuer); } catch { errors.push('WORKEASY360_ISSUER must be an absolute URL such as https://accounts.workeasy360.com'); }
+  try { issuerUrl = new URL(issuer); } catch { errors.push('WORKEASY360_ISSUER must be an absolute URL such as https://auth.workeasy360.com'); }
   if (issuerUrl) {
     if (issuer.endsWith('/')) errors.push('WORKEASY360_ISSUER must not end with a slash (it is compared exactly)');
     if (issuerUrl.search || issuerUrl.hash) errors.push('WORKEASY360_ISSUER must not have a query or fragment');
@@ -141,7 +156,13 @@ export function readWorkeasy360Config(env: NodeJS.ProcessEnv = process.env): Wor
   const productCode = env.WORKEASY360_PRODUCT_CODE?.trim() || 'workeasy_booking';
   if (!/^[a-z0-9_]{2,64}$/.test(productCode)) errors.push('WORKEASY360_PRODUCT_CODE must be 2-64 of a-z, 0-9 and _');
 
-  const purchaseUrl = env.WORKEASY360_PURCHASE_URL?.trim() || issuer;
+  if (keyId && !KEY_ID.test(keyId)) errors.push('WORKEASY360_KEY_ID must be 4-64 letters, digits and . _ : - (the credential id Super Admin shows)');
+
+  const storeUrl = env.WORKEASY360_STORE_URL?.trim() || DEFAULT_STORE_URL;
+  try {
+    const u = new URL(storeUrl);
+    if (u.protocol !== 'https:' && (production || u.protocol !== 'http:' || !isLoopback(u))) errors.push('WORKEASY360_STORE_URL must use https (http only on a loopback host outside production)');
+  } catch { errors.push('WORKEASY360_STORE_URL must be an absolute URL'); }
   const provisionOrganizations = bool(env.WORKEASY360_PROVISION_ORGANIZATIONS, true, 'WORKEASY360_PROVISION_ORGANIZATIONS', errors);
 
   if (errors.length) throw new Error(`Invalid WorkEasy360 configuration:\n - ${errors.join('\n - ')}`);
@@ -157,7 +178,7 @@ export function readWorkeasy360Config(env: NodeJS.ProcessEnv = process.env): Wor
     ssoOnly,
     defaultRole,
     provisionOrganizations,
-    purchaseUrl,
+    storeUrl,
     allowInsecureRequests: !production && issuerUrl !== null && issuerUrl.protocol === 'http:' && isLoopback(issuerUrl),
   };
 }

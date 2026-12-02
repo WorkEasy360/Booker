@@ -17,6 +17,7 @@ import { mountWebApp } from './web-app';
 import { agentConfig } from './services/ai-agent';
 import { initWorkeasy360 } from './workeasy360/runtime';
 import { workeasy360Router } from './workeasy360/routes';
+import { wellKnownRouter } from './workeasy360/well-known';
 
 import authRoutes from './routes/auth';
 import aiRoutes from './routes/ai';
@@ -36,6 +37,7 @@ import messagingWebhookRoutes from './routes/messaging-webhooks';
 import notificationRoutes from './routes/notifications';
 import integrationRoutes from './routes/integrations';
 import { processWebhookDeliveries, recoverInterruptedWebhooks } from './services/integrations/webhooks';
+import { startDemoRolling } from './services/demo-roll';
 
 // Fails fast on unsafe security settings (production) and invalid email settings, before any request is served.
 const security = initSecurityConfig();
@@ -82,6 +84,8 @@ app.get('/api/health', (_req, res) => {
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 // WorkEasy360 sign-in first: its back-channel logout receiver is a server-to-server form POST (no cookie, no Origin).
 app.use('/api/auth/workeasy360', workeasy360Router());
+// GET /.well-known/workeasy360-sso: the automatic sign-in setup document (ADR-074 section 3); 404 until configured.
+app.use(wellKnownRouter());
 app.use('/api/auth', authRoutes);
 
 // ─── Admin CRUD (all require JWT) ─────────────────────────────────────────────
@@ -127,6 +131,8 @@ if (process.env.NODE_ENV !== 'test') {
   let webhookTimer: NodeJS.Timeout | undefined;
   const server = app.listen(PORT, () => {
     console.log(`WorkEasy360 API running on http://localhost:${PORT}`);
+    // Development: the demo business (npm run demo) keeps today's records as the calendar moves on.
+    startDemoRolling();
     console.log(`Allowed app origins: ${security.allowedOrigins.join(', ')}`);
     console.log(webAppDir ? `Web app: served from ${webAppDir}` : 'Web app: not served by this process (WEB_DIST_DIR is not set)');
     for (const w of security.warnings) console.warn(`[security] ${w}`);
