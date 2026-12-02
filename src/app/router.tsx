@@ -1,6 +1,6 @@
 // This module builds and exports the router; its small route guards below reload with the whole file in development.
 /* eslint-disable react-refresh/only-export-components */
-import React, { lazy, Suspense } from 'react';
+import React, { lazy, Suspense, useEffect } from 'react';
 import { createBrowserRouter, Navigate, Outlet, Link, useLocation } from 'react-router-dom';
 import NotFoundPage from '@/pages/NotFoundPage';
 import RouteErrorPage from '@/pages/RouteErrorPage';
@@ -11,9 +11,39 @@ import { BrandedLoader, ProductLogo } from '@/components/brand';
 import { useAuth } from '@/contexts/AuthContext';
 import { canOpen, homePath } from '@/lib/permissions';
 import { PRODUCT_NAME } from '@/lib/brand';
+import { useWorkeasy360Config } from '@/hooks/useWorkeasy360Config';
+import { isUuid, lastAutoStart, recordAutoStart, shouldAutoStart, tabStorage, workeasy360StartUrl } from '@/lib/workeasy360';
+import AccessEndedPage from '@/features/auth/AccessEndedPage';
 
+/**
+ * Pages that need a session. With WorkEasy360 sign-in on (docs/workeasy360-sso.md, "Automatic sign-in"):
+ * - the launcher's ?organization=<uuid> always starts a sign-in for that organization;
+ * - a visit with no session starts one by itself (one login across products), except after a sign-out of this product
+ *   (the marker) or within 60 s of the last automatic start (the loop guard); then, as without WorkEasy360, the sign-in
+ *   page. API calls are never redirected: only this guard starts a sign-in.
+ */
 function RequireAuth() {
   const { user, isLoading, connectionError, retrySession } = useAuth();
+  const location = useLocation();
+  const w360 = useWorkeasy360Config();
+  const organization = new URLSearchParams(location.search).get('organization');
+  const launch = w360?.enabled && w360.startUrl && isUuid(organization)
+    ? workeasy360StartUrl(w360.startUrl, location.pathname, { organization })
+    : null;
+  const autoStart = !launch && !isLoading && !user && !connectionError && w360?.startUrl && shouldAutoStart({
+    config: w360, pathname: location.pathname, cookie: document.cookie, protocol: window.location.protocol,
+    now: Date.now(), lastAttempt: lastAutoStart(tabStorage()),
+  }) ? workeasy360StartUrl(w360.startUrl, location.pathname, { auto: true }) : null;
+
+  useEffect(() => {
+    if (launch) { window.location.assign(launch); return; }
+    if (autoStart) {
+      recordAutoStart(tabStorage(), Date.now());
+      window.location.assign(autoStart);
+    }
+  }, [launch, autoStart]);
+
+  if (launch || autoStart) return <BrandedLoader />;
   if (isLoading) return <BrandedLoader />;
   if (connectionError && !user) {
     return (
@@ -25,7 +55,13 @@ function RequireAuth() {
       </div>
     );
   }
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) {
+    // Wait for the WorkEasy360 settings before choosing, so the sign-in page does not flash before a sign-in starts.
+    if (w360 === undefined) return <BrandedLoader />;
+    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  }
+  // WorkEasy360 ended the organization's access: one page explains it (Store / Try again / Sign out).
+  if (user.workeasy360?.access && !user.workeasy360.access.allowed) return <AccessEndedPage reason={user.workeasy360.access.reason} />;
   return <Outlet />;
 }
 

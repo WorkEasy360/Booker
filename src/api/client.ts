@@ -1,6 +1,8 @@
 const BASE = '/api';
 
 export const SESSION_EXPIRED_EVENT = 'we360:session-expired';
+/** WorkEasy360 ended the organization's access during a session (403 WORKEASY360_ACCESS_ENDED); detail: the reason. */
+export const ACCESS_ENDED_EVENT = 'we360:access-ended';
 
 export class ApiError extends Error {
   constructor(message: string, public status: number, public code?: string) {
@@ -84,6 +86,10 @@ export async function apiRequest<T>(method: string, path: string, body?: unknown
     if (res.status === 401 && !path.startsWith('/auth/') && !path.startsWith('/public/')) {
       window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
     }
+    // One page explains it (AccessEndedPage) instead of every screen failing request by request.
+    if (res.status === 403 && err.code === 'WORKEASY360_ACCESS_ENDED') {
+      window.dispatchEvent(new CustomEvent(ACCESS_ENDED_EVENT, { detail: (json as { reason?: string }).reason ?? null }));
+    }
     throw new ApiError(message, res.status, err.code);
   }
 
@@ -116,6 +122,26 @@ export interface AuthUser {
   staffId?: string | null;
   /** Profile photo (My Account), or the photo of the linked staff record; null shows initials. */
   photoUrl?: string | null;
+  /**
+   * Present when the business is linked to WorkEasy360: whether this session was opened by a WorkEasy360 sign-in, and
+   * whether the organization may still use WorkEasy360 Booking (null when there is no answer to give).
+   */
+  workeasy360?: { signedIn: boolean; access: { allowed: boolean; writeAllowed: boolean; reason: string } | null };
+}
+
+/**
+ * Whether "Continue with WorkEasy360" is offered, whether it is the only way in (WORKEASY360_SSO_ONLY), the cookie that
+ * marks a sign-out (no automatic sign-in while it is there) and the WorkEasy360 Store for no product / no seat.
+ */
+export interface Workeasy360SignIn { enabled: boolean; ssoOnly: boolean; startUrl: string | null; signedOutMarker?: string | null; storeUrl?: string | null }
+
+let workeasy360SignIn: Promise<Workeasy360SignIn> | null = null;
+
+/** Asked once per page load (it changes only with the server's settings); a failed answer is asked again next time. */
+export function getWorkeasy360SignIn() {
+  workeasy360SignIn ??= request<Workeasy360SignIn>('GET', '/auth/workeasy360/config', undefined, { timeoutMs: SESSION_CHECK_TIMEOUT_MS });
+  workeasy360SignIn.catch(() => { workeasy360SignIn = null; });
+  return workeasy360SignIn;
 }
 
 export interface InvitationPreview { businessName: string; staffName: string; email: string; role: 'staff' | 'manager'; expiresAt: string }
@@ -189,9 +215,13 @@ export function getMe() {
   return request<AuthUser & { csrfToken?: string }>('GET', '/auth/me', undefined, { timeoutMs: SESSION_CHECK_TIMEOUT_MS });
 }
 
-export async function logout() {
+/**
+ * Ends this WorkEasy360 Booking session. With `workeasy360`, a WorkEasy360 session also gets WorkEasy360's own sign-out
+ * address (`endSessionUrl`), which the caller opens next.
+ */
+export async function logout(options: { workeasy360?: boolean } = {}) {
   try {
-    return await request<{ message: string }>('POST', '/auth/logout', {});
+    return await request<{ message: string; endSessionUrl?: string }>('POST', options.workeasy360 ? '/auth/logout?workeasy360=1' : '/auth/logout', {});
   } finally {
     csrfToken = null;
   }

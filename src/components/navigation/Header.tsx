@@ -147,6 +147,12 @@ export function Header({ onMobileMenuToggle, mobileMenuOpen }: HeaderProps) {
     navigate('/login');
   }
 
+  function signOutEverywhere() {
+    close();
+    forgetBusiness();
+    void logout({ workeasy360: true });
+  }
+
   const orgName = business?.name ?? '';
   const help = (path: string) => window.open(portalLink(path, business?.id), '_blank', 'noopener');
 
@@ -333,7 +339,11 @@ export function Header({ onMobileMenuToggle, mobileMenuOpen }: HeaderProps) {
               <button className={MENU_ITEM} onClick={() => { close(); window.open(portalLink('/wallets', business?.id), '_blank', 'noopener'); }}><Wallet className="w-5 h-5 text-text-secondary" aria-hidden="true" />Wallets &amp; Usage</button>
               <button className={MENU_ITEM} onClick={() => { close(); help('/support'); }}><LifeBuoy className="w-5 h-5 text-text-secondary" aria-hidden="true" />Help</button>
               <div className="border-t border-border mt-1.5 pt-1.5">
-                <button className={cn(MENU_ITEM, 'text-red-600 hover:bg-red-50')} onClick={signOut}><LogOut className="w-5 h-5" aria-hidden="true" />{t('menu.signOut')}</button>
+                <button className={cn(MENU_ITEM, 'text-red-600 hover:bg-red-50')} onClick={signOut}><LogOut className="w-5 h-5" aria-hidden="true" />{user?.workeasy360?.signedIn ? 'Sign out of Booking' : t('menu.signOut')}</button>
+                {user?.workeasy360?.signedIn && (
+                  // Ends this Booking session, then the browser goes to WorkEasy360 to sign out there too.
+                  <button className={cn(MENU_ITEM, 'text-red-600 hover:bg-red-50')} onClick={signOutEverywhere}><LogOut className="w-5 h-5" aria-hidden="true" />Sign out of Booking and WorkEasy360</button>
+                )}
               </div>
             </div>
           )}
