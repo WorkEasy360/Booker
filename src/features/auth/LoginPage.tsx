@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { Eye, EyeOff, AlertCircle, ShieldCheck, Mail, Lock, LogIn, UserPlus, CalendarDays, CalendarClock, Link2 } from 'lucide-react';
+import { Eye, EyeOff, AlertCircle, ShieldCheck, Mail, Lock, LogIn, UserPlus, CalendarDays, CalendarClock, Link2, ExternalLink } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
-import { ApiError, type AuthUser } from '@/api/client';
+import { ApiError, getWorkeasy360SignIn, type AuthUser, type Workeasy360SignIn } from '@/api/client';
+import { isUuid, offersStore, safeNext, workeasy360ErrorMessage, workeasy360StartUrl } from '@/lib/workeasy360';
 import { useLanguage } from '@/i18n/LanguageContext';
 import { canOpen, homePath } from '@/lib/permissions';
 import { PRODUCT_NAME } from '@/lib/brand';
@@ -17,8 +18,29 @@ export default function LoginPage() {
   const { t, lang } = useLanguage();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = (location.state as { from?: string })?.from;
-  const signupSuccess = new URLSearchParams(location.search).get('registered') === '1';
+  const query = new URLSearchParams(location.search);
+  // The page they wanted: from the router, or ?next= when a silent WorkEasy360 start found no sign-in there.
+  const from = (location.state as { from?: string })?.from ?? safeNext(query.get('next')) ?? undefined;
+  const signupSuccess = query.get('registered') === '1';
+  // A WorkEasy360 sign-in that did not complete comes back here with a fixed code (server: workeasy360/routes.ts).
+  const ssoError = workeasy360ErrorMessage(query.get('sso_error'), query.get('reason'));
+  const ssoStore = offersStore(query.get('sso_error'), query.get('reason'));
+  const launcherOrganization = query.get('organization');
+  const [w360, setW360] = useState<Workeasy360SignIn | null>(null);
+  useEffect(() => {
+    // Offered as a choice, never started automatically from this page (integration guide 6a).
+    let cancelled = false;
+    getWorkeasy360SignIn().then(c => {
+      if (cancelled) return;
+      setW360(c);
+      // The launcher's ?organization=<uuid> always starts a sign-in for that organization, here too.
+      if (c.enabled && c.startUrl && isUuid(launcherOrganization)) window.location.assign(workeasy360StartUrl(c.startUrl, from, { organization: launcherOrganization }));
+    }).catch(() => { /* not offered */ });
+    return () => { cancelled = true; };
+    // Read once, when the page opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const passwordForm = !w360?.ssoOnly;
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -81,6 +103,37 @@ export default function LoginPage() {
         </div>
       )}
 
+      {ssoError && !error && (
+        <div className="mb-5 flex items-center gap-2 text-sm text-red-600 bg-red-50 rounded-xl px-4 py-3" role="alert">
+          <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          {ssoError}
+        </div>
+      )}
+
+      {ssoError && !error && ssoStore && w360?.storeUrl && (
+        // No product or no seat: the way forward is the WorkEasy360 Store.
+        <a href={w360.storeUrl} className="-mt-2 mb-5 flex items-center justify-center gap-2 h-11 rounded-xl bg-primary text-white text-[15px] font-semibold hover:bg-primary-dark focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2">
+          <ExternalLink className="w-4 h-4" aria-hidden="true" />Open the WorkEasy360 Store
+        </a>
+      )}
+
+      {w360?.enabled && w360.startUrl && (
+        <div className={passwordForm ? 'mb-6 lg:mb-[20px]' : ''}>
+          <a
+            href={workeasy360StartUrl(w360.startUrl, from)}
+            className="w-full h-[54px] sm:h-[56px] lg:h-[55.5px] rounded-xl lg:rounded-[13px] border-2 border-[#22A04B] bg-white text-[#0F172A] text-[17px] sm:text-[20px] lg:text-[21px] font-semibold lg:font-bold flex items-center justify-center gap-3 hover:bg-[#F3FBF6] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            Continue with WorkEasy360
+          </a>
+          {passwordForm && (
+            <p className="mt-5 lg:mt-[18px] flex items-center gap-3 text-[14px] lg:text-[16px] text-[#475569]" aria-hidden="true">
+              <span className="h-px flex-1 bg-[#E2E8F0]" />or sign in with your email<span className="h-px flex-1 bg-[#E2E8F0]" />
+            </p>
+          )}
+        </div>
+      )}
+
+      {passwordForm && (
       <form onSubmit={handleSubmit} noValidate>
         <label htmlFor="login-email" className={LABEL}>{t('login.email')}</label>
         <div className="relative">
@@ -148,7 +201,10 @@ export default function LoginPage() {
           {loading ? t('login.submitting') : t('login.submit')}
         </button>
       </form>
+      )}
 
+      {passwordForm && (
+      <>
       <div className="relative my-6 lg:mt-[17px] lg:mb-[16px] lg:h-[39px] flex items-center justify-center" aria-hidden="true">
         <span className="absolute inset-x-0 top-1/2 h-px lg:h-[1.5px] bg-[#E2E8F0]" />
         <span className="relative px-4 py-1.5 lg:p-0 lg:w-[60px] lg:h-[39px] lg:flex lg:items-center lg:justify-center rounded-full border border-[#E2E8F0] lg:border-[1.5px] lg:border-[#DCE3EC] bg-white text-[15px] lg:text-[18px] font-semibold lg:font-bold text-[#334155] lg:text-[#33476A]">OR</span>
@@ -161,6 +217,8 @@ export default function LoginPage() {
         <UserPlus className="w-6 h-6 lg:w-[34px] lg:h-[34px] text-[#16A34A]" strokeWidth={1.8} aria-hidden="true" />
         {t('login.create')}
       </Link>
+      </>
+      )}
 
       <ul className="mt-7 lg:mt-[36px] grid grid-cols-3 lg:grid-cols-[168.5px_172px_167px] gap-2.5 sm:gap-4 lg:gap-[19px]" aria-label="What you can do">
         {[
